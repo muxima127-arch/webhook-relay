@@ -18,6 +18,10 @@ export async function createPgliteDb(): Promise<Db> {
 export async function createNodePgDb(connectionString: string): Promise<Db> {
   const { default: pg } = await import("pg");
   const pool = new pg.Pool({ connectionString });
+  // An idle client can emit 'error' (e.g. the server restarts); without a listener Node would crash.
+  pool.on("error", (err: Error) => {
+    console.error(`postgres pool error: ${err.message}`);
+  });
   return {
     async query<T>(sql: string, params: unknown[] = []) {
       const res = await pool.query(sql, params);

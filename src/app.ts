@@ -10,6 +10,8 @@ export interface AppOptions {
   now?: () => Date;
   /** Max clock skew accepted on X-Timestamp. Default 5 minutes. */
   toleranceMs?: number;
+  /** Enable Fastify request/error logging. Off by default (tests); the server turns it on. */
+  logger?: boolean;
 }
 
 const EVENT_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -36,9 +38,11 @@ function publicEvent(e: EventRow) {
 
 export function buildApp(opts: AppOptions): FastifyInstance {
   const now = opts.now ?? (() => new Date());
-  const app = Fastify({ bodyLimit: 1_048_576 });
+  const app = Fastify({ bodyLimit: 1_048_576, logger: opts.logger ?? false });
 
   // Keep the exact bytes: the signature covers the raw body, not a re-serialised object.
+  // Only JSON is accepted; any other content type gets 415 from Fastify.
+  app.removeAllContentTypeParsers();
   app.addContentTypeParser("application/json", { parseAs: "buffer" }, (_req, body, done) => {
     done(null, body);
   });
@@ -46,10 +50,13 @@ export function buildApp(opts: AppOptions): FastifyInstance {
   app.get("/healthz", async () => ({ ok: true }));
 
   app.post("/webhooks", async (req, reply) => {
-    const raw = req.body as Buffer;
+    // No body or no content-type: treat as an empty body so the signature check answers 401.
+    const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const eventId = req.headers[EVENT_ID_HEADER];
     const result = verify({
       secret: opts.webhookSecret,
       timestamp: req.headers[TIMESTAMP_HEADER] as string | undefined,
+      eventId: typeof eventId === "string" ? eventId : undefined,
       signature: req.headers[SIGNATURE_HEADER] as string | undefined,
       rawBody: raw,
       nowMs: now().getTime(),
@@ -58,7 +65,6 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (!result.ok) {
       return reply.code(401).send({ error: "invalid_signature", reason: result.reason });
     }
-    const eventId = req.headers[EVENT_ID_HEADER];
     if (typeof eventId !== "string" || !EVENT_ID_RE.test(eventId)) {
       return reply.code(400).send({ error: "invalid_event_id" });
     }

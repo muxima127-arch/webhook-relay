@@ -81,10 +81,38 @@ describe("HTTP API", () => {
     const ts = String(tsNow());
     const r = await post({
       body: "not json",
-      headers: { ...good.headers, "x-timestamp": ts, "x-signature": sign(SECRET, ts, "not json") },
+      headers: { ...good.headers, "x-timestamp": ts, "x-signature": sign(SECRET, ts, "evt_2", "not json") },
     });
     expect(r.statusCode).toBe(400);
     expect(r.json()).toEqual({ error: "invalid_json" });
+  });
+
+  it("does not accept a captured signed request replayed under a different event id", async () => {
+    const req = buildSignedEvent({ secret: SECRET, payload: { a: 1 }, eventId: "evt_A", timestampSec: tsNow() });
+    expect((await post(req)).statusCode).toBe(202);
+    for (const id of ["evt_B", "evt_C"]) {
+      const r = await post({ ...req, headers: { ...req.headers, "x-event-id": id } });
+      expect(r.statusCode).toBe(401);
+      expect(r.json()).toEqual({ error: "invalid_signature", reason: "mismatch" });
+    }
+    expect((await store.listEvents(10)).map((e) => e.eventId)).toEqual(["evt_A"]);
+  });
+
+  it("answers 401, not 500, when the body and content-type are missing", async () => {
+    const r = await app.inject({
+      method: "POST",
+      url: "/webhooks",
+      headers: { "x-timestamp": String(tsNow()), "x-signature": "sha256=abc", "x-event-id": "evt_1" },
+    });
+    expect(r.statusCode).toBe(401);
+    expect(r.json()).toEqual({ error: "invalid_signature", reason: "mismatch" });
+  });
+
+  it("rejects non-JSON content types with 415 and stores nothing", async () => {
+    const req = buildSignedEvent({ secret: SECRET, payload: { a: 1 }, eventId: "evt_1", timestampSec: tsNow() });
+    const r = await post({ ...req, headers: { ...req.headers, "content-type": "text/plain" } });
+    expect(r.statusCode).toBe(415);
+    expect(await store.listEvents(10)).toHaveLength(0);
   });
 
   it("protects admin routes with the bearer token", async () => {

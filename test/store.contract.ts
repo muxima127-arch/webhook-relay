@@ -39,6 +39,17 @@ export function storeContract(name: string, makeDb: () => Promise<Db>, skip = fa
       expect(await store.claimDue(t0, 10, 5000)).toHaveLength(0);
     });
 
+    it("concurrent claimers never receive the same event", async () => {
+      for (let i = 0; i < 30; i++) await store.insertEvent(`evt_${i}`, "{}", t0);
+      // Separate Store instances, claims issued at the same time. On a real pool these run on
+      // different connections (FOR UPDATE SKIP LOCKED); on PGlite they are serialised.
+      const workers = [new Store(db), new Store(db), new Store(db), new Store(db)];
+      const results = await Promise.all(workers.map((w) => w.claimDue(t0, 10, 5000)));
+      const ids = results.flat().map((e) => e.eventId);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(ids).toHaveLength(30);
+    });
+
     it("re-claims an event whose lease expired (crashed worker)", async () => {
       await store.insertEvent("evt_1", "{}", t0);
       await store.claimDue(t0, 10, 5000);

@@ -21,6 +21,7 @@ const app = buildApp({
   store,
   webhookSecret: config.webhookSecret,
   adminToken: config.adminToken,
+  logger: true,
 });
 
 let busy = false;

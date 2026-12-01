@@ -21,7 +21,7 @@ describe("end to end: 503, 503, 200 and idempotent redelivery", () => {
     await db.close();
   });
 
-  it("applies the effect exactly once at the consumer even though the relay delivers 4 times", async () => {
+  it("the consumer applies the effect once although the relay delivers 4 times (at-least-once)", async () => {
     const consumer = buildConsumer({ failFirst: 2 });
     await consumer.app.listen({ port: 0, host: "127.0.0.1" });
     closeConsumer = () => consumer.app.close();

@@ -14,14 +14,15 @@ export function buildSignedEvent(opts: {
   timestampSec?: number;
 }): SignedRequest {
   const body = JSON.stringify(opts.payload);
+  const eventId = opts.eventId ?? randomUUID();
   const timestamp = String(opts.timestampSec ?? Math.floor(Date.now() / 1000));
   return {
     body,
     headers: {
       "content-type": "application/json",
-      [EVENT_ID_HEADER]: opts.eventId ?? randomUUID(),
+      [EVENT_ID_HEADER]: eventId,
       [TIMESTAMP_HEADER]: timestamp,
-      [SIGNATURE_HEADER]: sign(opts.secret, timestamp, body),
+      [SIGNATURE_HEADER]: sign(opts.secret, timestamp, eventId, body),
     },
   };
 }
