@@ -9,7 +9,7 @@ npm ci
 npm run lint && npm run typecheck && npm test
 ```
 
-Node 20 or newer. No database is needed for the default test run: the store tests run
+Node 22.12 or newer (the lint and test tools in the lockfile need it). No database is needed for the default test run: the store tests run
 against PGlite (PostgreSQL compiled to WASM).
 
 ## Running the PostgreSQL integration tests

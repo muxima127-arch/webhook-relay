@@ -16,7 +16,7 @@ queue, backoff and audit trail.
 
 webhook-relay sits in front of the consumer:
 
-- It accepts only events with a valid HMAC signature and a fresh timestamp.
+- It accepts only events with a valid HMAC signature (over timestamp, event id and body) and a timestamp within 5 minutes.
 - It stores each event before acknowledging it (`202`), so a consumer outage does not lose it.
 - It forwards to the destination, retrying with doubling delays on 5xx, 408, 429 and network errors.
 - It records every attempt (status code, duration, error) so support can answer "was it delivered?".
@@ -34,7 +34,7 @@ attempt. The consumer must deduplicate on it. The demo's example consumer does.
 
 ## Install
 
-Requires Node 20 or newer (developed on Node v24.14.1, npm 11.11.0).
+Requires Node 22.12 or newer (developed on Node v24.14.1, npm 11.11.0; CI uses Node 22). Node 20 is not supported because the lint and test tools in the lockfile need 22.12 or newer.
 
 ```bash
 npm ci
@@ -56,27 +56,32 @@ emitter -> relay: HTTP 202 {"id":"evt_order_1001","duplicate":false}
 emitter re-sends same event: HTTP 200 {"id":"evt_order_1001","duplicate":true}
 event evt_order_1001: status=delivered attempts=3
   attempt 1  +   0ms  http=503  retry  (HTTP 503)
-  attempt 2  + 219ms  http=503  retry  (HTTP 503)
-  attempt 3  + 626ms  http=200  success
+  attempt 2  + 220ms  http=503  retry  (HTTP 503)
+  attempt 3  + 631ms  http=200  success
 consumer effects applied: 1 (requests seen: 3)
+  check ok    consumer replied 503, 503, 200
+  check ok    one effect at the consumer
 operator redelivers the same event: HTTP 202
 event evt_order_1001: status=delivered attempts=1
   attempt 1  +   0ms  http=503  retry  (HTTP 503)
-  attempt 2  + 219ms  http=503  retry  (HTTP 503)
-  attempt 3  + 626ms  http=200  success
-  attempt 1  + 632ms  http=200  success
+  attempt 2  + 220ms  http=503  retry  (HTTP 503)
+  attempt 3  + 631ms  http=200  success
+  attempt 1  + 636ms  http=200  success
 consumer effects applied: 1 (requests seen: 4, last reply duplicate=true)
+  check ok    redelivery reached the consumer but the effect count stayed at 1
 
 == 2. provoked failure: bad signature ==
 forged event -> relay: HTTP 401 {"error":"invalid_signature","reason":"mismatch"}
 events stored: evt_order_1001
+  check ok    forged event answered 401 and was not stored
 
 == 3. provoked failure: destination always 503 (max 3 attempts) ==
 event evt_order_1002: status=dead attempts=3
   attempt 1  +   0ms  http=503  retry  (HTTP 503)
   attempt 2  + 217ms  http=503  retry  (HTTP 503)
-  attempt 3  + 622ms  http=503  dead  (HTTP 503 (retries exhausted after 3 attempts))
+  attempt 3  + 625ms  http=503  dead  (HTTP 503 (retries exhausted after 3 attempts))
 dead-letter queue: evt_order_1002
+  check ok    exhausted event is in the dead-letter queue
 ```
 
 Environment of that run: macOS (Darwin, arm64), Apple M2, Node v24.14.1, npm 11.11.0,
@@ -124,14 +129,16 @@ The schema is created on startup with `CREATE TABLE IF NOT EXISTS`. There is no 
 ### Sending an event
 
 Headers: `X-Event-Id` (1 to 128 chars of `A-Za-z0-9._:-`), `X-Timestamp` (Unix seconds),
-`X-Signature: sha256=<hex>` where the hex is `HMAC-SHA256(secret, "<timestamp>." + rawBody)`.
+`X-Signature: sha256=<hex>` where the hex is `HMAC-SHA256(secret, "<timestamp>.<eventId>." + rawBody)`.
+The event id is part of the signed string, so a captured request cannot be replayed under another id.
+Resending the identical request within the window gets `200 duplicate:true` and is not delivered twice.
 Timestamps more than 5 minutes from the relay clock are rejected. `src/example/emitter.ts` is a reference signer.
 
 ### API
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `POST /webhooks` | signature | `202` stored, `200` duplicate id, `401` bad or stale signature, `400` bad id or non-JSON body |
+| `POST /webhooks` | signature | `202` stored, `200` duplicate id, `401` bad, missing or stale signature (or missing event id), `400` bad id or non-JSON body, `415` content type other than `application/json` |
 | `GET /events?status=&limit=` | admin | List events |
 | `GET /events/:id` | admin | Event with its delivery history |
 | `POST /events/:id/redeliver` | admin | Queue a delivered or dead event again |
@@ -154,14 +161,14 @@ instance serves one destination. Fan-out means running one instance per destinat
 
 Store: all SQL lives in `src/store.ts` behind a two-method `Db` interface. The same SQL runs
 on PGlite (real PostgreSQL compiled to WASM) in local tests and on node-postgres in
-production. Alternative considered: an in-memory fake store for unit tests. It would be
+the server (that path has not been run yet, see below). Alternative considered: an in-memory fake store for unit tests. It would be
 faster to start but would not exercise `ON CONFLICT`, `FOR UPDATE SKIP LOCKED` or timestamp
 handling. Trade-off accepted: each test file pays about a second to boot PGlite, and PGlite
 is single-connection, so it cannot show real lock contention between workers.
 
 ## How the delivery loop works
 
-1. `claimDue` runs one `UPDATE ... WHERE event_id IN (SELECT ... FOR UPDATE SKIP LOCKED) RETURNING` that marks due events `in_flight` with a lease (timeout + 5 s). Two workers do not claim the same row; a crashed worker's row is claimed again when the lease expires.
+1. `claimDue` runs one `UPDATE ... WHERE event_id IN (SELECT ... FOR UPDATE SKIP LOCKED) RETURNING` that marks due events `in_flight` with a lease (timeout + 5 s). The design intent is that two workers do not claim the same row. Only a concurrent-claim test exists (`concurrent claimers never receive the same event`), and on PGlite it runs serialised, so real lock contention is PENDING until the integration job runs it on a PostgreSQL server. A crashed worker's row is claimed again when the lease expires (tested with a fake clock).
 2. The deliverer POSTs the stored body with `Idempotency-Key` and `X-Relay-Attempt` headers.
 3. 2xx: `delivered`. 5xx, 408, 429, network error, timeout: `pending` again after the backoff delay, or `dead` once `MAX_ATTEMPTS` is reached. Other 4xx and 3xx: `dead` at once.
 4. Every attempt is one row in `deliveries`.
@@ -175,13 +182,13 @@ npm run build
 npm test
 ```
 
-What exists: signature (valid, tampered body, wrong secret, replay window, missing headers),
+What exists: signature (valid, tampered body, event id swapped, wrong secret, replay window, missing headers),
 backoff (doubling, cap, bad input), config (defaults, missing vars, non-http and credentialed
-destinations), store contract (insert once, claim only when due, lease expiry, history,
+destinations), store contract (insert once, claim only when due, concurrent claimers, lease expiry, history,
 requeue rules), deliverer (503, 503, 200 with exact backoff timing; exhausted retries; permanent 4xx; 429 and network
 errors; redirects not followed; payload cannot change the destination), HTTP API (signature
-rejections, duplicates, admin auth, dead-letter requeue) and one end-to-end test over real HTTP
-on 127.0.0.1 asserting four deliveries but a single effect at the consumer.
+rejections, replay under another event id, missing body, 415, duplicates, admin auth, dead-letter requeue) and one end-to-end test over real HTTP
+on 127.0.0.1 asserting four deliveries but a single effect at the consumer. `npm run demo` also asserts its own results and exits non-zero if one fails. The demo calls `deliverer.tick()` by hand instead of the polling timer in `src/main.ts`.
 
 ## What was and was not verified
 
@@ -190,12 +197,12 @@ Run locally (macOS arm64, Node v24.14.1) after a clean `npm ci`:
 - `npm run lint`: no output, exit 0.
 - `npm run typecheck`: no errors.
 - `npm run build`: emits `dist/`.
-- `npm test`: 7 files passed, 1 skipped; 33 tests passed, 5 skipped.
-- `npm run demo`: output above.
+- `npm test`: 7 files passed, 1 skipped; 38 tests passed, 6 skipped.
+- `npm run demo`: output above, exit 0 (the demo now asserts its checks).
 
 Not run yet (PENDING):
 
-- `test/store.pg.integration.test.ts` (5 tests, the store contract against a real PostgreSQL via node-postgres). It is skipped unless `DATABASE_URL` is set. No PostgreSQL or running Docker daemon was available where this was built. The CI job `integration` in `.github/workflows/ci.yml` runs it against a `postgres:16` service container, but that workflow has not run on GitHub yet.
+- `test/store.pg.integration.test.ts` (6 tests, the store contract against a real PostgreSQL via node-postgres). It is skipped unless `DATABASE_URL` is set. No PostgreSQL or running Docker daemon was available where this was built. The CI job `integration` in `.github/workflows/ci.yml` runs it against a `postgres:16` service container, but that workflow has not run on GitHub yet.
 - `src/main.ts` (the real server entry point with node-postgres and the polling timer) has not been started. Its pieces are covered by tests, the wiring is not.
 - The GitHub Actions workflow itself: only checked as valid YAML.
 
@@ -205,6 +212,7 @@ Mocks: unit tests of the deliverer use a fake `fetch` and a fake clock. The end-
 
 - One destination per instance; no per-event routing.
 - At-least-once only. No exactly-once, no ordering guarantee across events.
+- Replay protection is limited to the 5 minute window plus dedup by event id. An identical request is acknowledged as a duplicate, never delivered twice; there is no nonce store beyond the event table, and events are never purged.
 - The relay does not sign outgoing requests, so the destination cannot verify that a request came from the relay. Protect the destination with a network rule or add an auth header.
 - Backoff has no jitter, so many events failing together retry together.
 - The attempt counter and retry budget reset on requeue/redeliver; history rows keep their original attempt numbers.

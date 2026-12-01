@@ -22,6 +22,13 @@ interface History {
   deliveries: { attempt: number; startedAt: string; statusCode: number | null; outcome: string; error: string | null }[];
 }
 
+let failures = 0;
+/** Print and count a check; the demo exits non-zero if any check fails. */
+function check(label: string, ok: boolean): void {
+  console.log(`  check ${ok ? "ok  " : "FAIL"}  ${label}`);
+  if (!ok) failures++;
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function main(): Promise<void> {
@@ -77,12 +84,15 @@ async function main(): Promise<void> {
   await runUntilSettled(d1, "evt_order_1001");
   await printHistory("evt_order_1001");
   console.log(`consumer effects applied: ${c1.effects.size} (requests seen: ${c1.requests.length})`);
+  check("consumer replied 503, 503, 200", c1.requests.map((q) => q.status).join(",") === "503,503,200");
+  check("one effect at the consumer", c1.effects.size === 1);
 
   r = await fetch(`${relayUrl}/events/evt_order_1001/redeliver`, { method: "POST", headers: admin });
   console.log(`operator redelivers the same event: HTTP ${r.status}`);
   await d1.tick();
   await printHistory("evt_order_1001");
   console.log(`consumer effects applied: ${c1.effects.size} (requests seen: ${c1.requests.length}, last reply duplicate=${c1.requests.at(-1)?.duplicate})`);
+  check("redelivery reached the consumer but the effect count stayed at 1", c1.requests.length === 4 && c1.effects.size === 1);
 
   // 2. Provoked failure: bad signature.
   console.log("\n== 2. provoked failure: bad signature ==");
@@ -91,6 +101,7 @@ async function main(): Promise<void> {
   console.log(`forged event -> relay: HTTP ${r.status} ${JSON.stringify(await r.json())}`);
   const all = (await (await fetch(`${relayUrl}/events`, { headers: admin })).json()) as { events: { id: string }[] };
   console.log(`events stored: ${all.events.map((e) => e.id).join(", ")}`);
+  check("forged event answered 401 and was not stored", r.status === 401 && !all.events.some((e) => e.id === "evt_forged"));
 
   // 3. Provoked failure: destination never recovers -> dead-letter queue.
   console.log("\n== 3. provoked failure: destination always 503 (max 3 attempts) ==");
@@ -101,6 +112,7 @@ async function main(): Promise<void> {
   await printHistory("evt_order_1002");
   const dead = (await (await fetch(`${relayUrl}/dead-letters`, { headers: admin })).json()) as { events: { id: string }[] };
   console.log(`dead-letter queue: ${dead.events.map((e) => e.id).join(", ")}`);
+  check("exhausted event is in the dead-letter queue", dead.events.some((e) => e.id === "evt_order_1002"));
 
   await c1.app.close();
   await c3.app.close();
@@ -109,3 +121,7 @@ async function main(): Promise<void> {
 }
 
 await main();
+if (failures > 0) {
+  console.error(`demo: ${failures} check(s) failed`);
+  process.exit(1);
+}
